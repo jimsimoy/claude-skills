@@ -10,6 +10,8 @@ A quick glance says "looks close enough." A scored comparison catches the
 broken experience. This skill replaces the glance with a number and a
 concrete fix list.
 
+> No reference design to compare against, only a page that looks generic or AI-made? Use `ui-craft` first to redesign it, then use this skill as the acceptance gate against the result.
+
 ## When to run it
 
 - Right after a UI component or page is implemented from a design reference.
