@@ -63,3 +63,6 @@ Change features, flows or data; add dependencies for looks; use trend words as d
 - Copy has no hype words or invented proof.
 - The five direction lines are visible in the result and it would look wrong on a different product.
 - Phone width and contrast checked.
+
+---
+Idea source (not copied): the unslop skill by Damir Sokolovsky, CC BY 4.0, https://github.com/heydamir/unslop (audit signs, direction, passes). Wording, signs list and passes here are our own; credit given in line with its licence.

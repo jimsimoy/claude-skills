@@ -23,3 +23,6 @@ Read-only. Find what is wrong or wasteful in a change, and say it so a non-speci
 ## Output
 
 For each finding: severity, file:line, what is wrong in one plain sentence, what happens to a user if it ships, the smallest fix. End with a one-line verdict (ship / fix first) and what you could not check. Do not edit files and do not post comments unless the user asks.
+
+---
+Idea source (not copied): the review skill of the Ponytail project (MIT, https://github.com/DietrichGebert/ponytail). Wording here is our own.

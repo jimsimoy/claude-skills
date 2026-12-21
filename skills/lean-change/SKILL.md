@@ -49,3 +49,6 @@ Validation at trust boundaries, error handling that prevents data loss, security
 ## Reply shape
 
 Lead with what changed and where, then the skipped/unchecked line. No tour of the code, no restating the task.
+
+---
+Idea source (not copied): the Ponytail skill by DietrichGebert, MIT, https://github.com/DietrichGebert/ponytail. Wording and structure here are our own.

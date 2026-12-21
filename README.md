@@ -28,6 +28,14 @@ Skills extend Claude Code with a packaged workflow — instructions plus, where 
 | [**realchrome**](skills/realchrome) | Instructions + script | Attach to a real Chrome the user launched and logged into (dedicated debug profile or the everyday Chrome) instead of an automation-launched browser, so bot checks such as Turnstile see an ordinary browser; read-only by default on live sites |
 | [**nofluff**](skills/nofluff) | Instructions only | Answer-first, filler-free replies in three density levels — strips ceremony while keeping code, paths, numbers, errors and certainty qualifiers exact |
 | [**localsave**](skills/localsave) | Instructions + script | Save a session's transcript and a secrets-free summary to local disk — only from a local session, never from or via a Claude Code web session, and never into an un-ignored git tree |
+| [**ui-craft**](skills/ui-craft) | Instructions only | Turn a generic, AI-looking web UI into one with its own character: audit the tell-tale signs, set a five-line direction, then fix nine passes in order (spacing, colour, icons, copy, type, layout, details, visuals, motion) |
+| [**public-reader**](skills/public-reader) | Instructions + script | Research reads of public pages without logins or cookies: GitHub search and READMEs via gh, web pages as text, Reddit; stops at the first block and hands off to realchrome |
+| [**lean-change**](skills/lean-change) | Instructions only | Smallest complete change for any coding task: scope first, then reuse > standard library > existing dependency > minimal code; one test for risky logic; lite / full / ultra levels |
+| [**lean-review**](skills/lean-review) | Instructions only | Read-only review of a diff, commit or PR that reads the connected code too; ranked plain-language findings |
+| [**lean-audit**](skills/lean-audit) | Instructions only | Read-only whole-repo audit: bugs, security, load, untested risk, slow paths, what to delete, merge or split |
+| [**lean-debt**](skills/lean-debt) | Instructions only | Lists every `shortcut:` comment as a debt ledger with its replacement trigger |
+
+Some skills were inspired by third-party projects and say so at the bottom of their SKILL.md: `lean-*` (Ponytail, MIT) and `ui-craft` (unslop, CC BY 4.0). They are rewritten in our own words; no files or text were copied.
 
 ## Installing a skill
 
@@ -48,6 +56,9 @@ Every skill here that runs code documents exactly what it does and doesn't do in
 - Neither touches credentials, platform accounts, browser sessions, or anything outside its own working directory and config file.
 - `realchrome` bundles one launcher script that starts/inspects/stops a Chrome instance with DevTools bound to `127.0.0.1`; it never solves or bypasses CAPTCHAs, and logins stay in the Chrome profile.
 - `localsave` bundles one shell script that copies the current session's own transcript to a local folder; no network calls, refuses in a web session (`CLAUDE_CODE_REMOTE=true`) and refuses a destination inside a git work tree unless it is gitignored there.
+- `public-reader` bundles one standard-library Python script: public pages only, one request per 2 s, stops at the first 403/429 (no retries, no disguise), reads no cookies or credentials; GitHub reads go through the already logged-in `gh` CLI with read-only commands.
+- `ui-craft` is instructions only; it works on a copy of the UI you point it at, asks before generating any image, and never copies a real brand's look.
+- `lean-change`, `lean-review`, `lean-audit` and `lean-debt` are instructions only; the review and audit skills are read-only and change nothing in the repo they inspect.
 - `gauntlet-loop`, `visual-verdict` and `nofluff` bundle no code at all — they are instructions. `nofluff` additionally makes no network calls and touches no files, state or credentials; it only changes how replies are worded.
 
 No skill here shells out to unreviewed remote code, executes anything dynamically constructed from external input, or exfiltrates data beyond what's explicitly documented.

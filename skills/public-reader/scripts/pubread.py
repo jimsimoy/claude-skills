@@ -11,24 +11,49 @@
 Output is plain text for an agent to read. Requests are paced (2 s gap) and capped; a 403/429 stops the run
 (no retry loop) and says to use a real browser for that page instead.
 """
-import argparse, html, json, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, html, ipaddress, json, re, socket, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 UA = "public-reader/1.0 (research script; public pages only)"
 GAP = 2.0
 _last = [0.0]
 
 
+def check_public(url):
+    """Allow only http(s) URLs whose host resolves to public addresses (no file://, localhost, LAN, metadata)."""
+    u = urllib.parse.urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        sys.exit("STOP: only http(s) URLs are allowed.")
+    try:
+        infos = socket.getaddrinfo(u.hostname, u.port or (443 if u.scheme == "https" else 80))
+    except OSError as e:
+        sys.exit(f"STOP: cannot resolve {u.hostname}: {e}")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            sys.exit(f"STOP: {u.hostname} resolves to a non-public address; refusing.")
+
+
+class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_public(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def get(url, accept="*/*"):
+    check_public(url)
     wait = GAP - (time.time() - _last[0])
     if wait > 0:
         time.sleep(wait)
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": accept})
+    opener = urllib.request.build_opener(_CheckedRedirect)
     try:
-        with urllib.request.urlopen(req, timeout=25) as r:
+        with opener.open(req, timeout=25) as r:
             _last[0] = time.time()
             return r.read(2_000_000).decode(r.headers.get_content_charset() or "utf-8", "replace")
     except urllib.error.HTTPError as e:
-        sys.exit(f"STOP: HTTP {e.code} for {url}. Not retrying; open this page in a real browser (skill realchrome) if you need it.")
+        if e.code in (403, 429):
+            sys.exit(f"STOP: HTTP {e.code} for {url}. Not retrying; open this page in a real browser (skill realchrome) if you need it.")
+        sys.exit(f"STOP: HTTP {e.code} for {url}. Not a block; check the address.")
     except Exception as e:
         sys.exit(f"STOP: {type(e).__name__}: {e}")
 
@@ -75,11 +100,15 @@ def gh(*args):
 
 def cmd_github(a):
     if a.action == "search":
-        out = gh("search", "repos", a.arg, "--limit", str(a.limit), "--json", "fullName,description,stargazersCount,updatedAt,license")
+        out = gh("search", "repos", "--limit", str(a.limit), "--json", "fullName,description,stargazersCount,updatedAt,license", "--", a.arg)
         for r in json.loads(out):
             lic = (r.get("license") or {}).get("key", "no licence")
             print(f"- {r['fullName']} ({r['stargazersCount']} stars, {lic}, updated {r['updatedAt'][:10]})\n  {r.get('description') or ''}")
     elif a.action == "readme":
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", a.arg):
+            sys.exit("STOP: give the repository as OWNER/REPO.")
+        if gh("api", f"repos/{a.arg}", "--jq", ".private").strip() != "false":
+            sys.exit("STOP: not a public repository; refusing.")
         print(gh("api", f"repos/{a.arg}/readme", "-H", "Accept: application/vnd.github.raw")[:12000])
 
 
@@ -100,7 +129,7 @@ def main():
     g = sub.add_parser("github"); g.add_argument("action", choices=["search", "readme"]); g.add_argument("arg"); g.add_argument("--limit", type=int, default=10)
     w = sub.add_parser("web"); w.add_argument("arg"); w.add_argument("--max-chars", type=int, default=6000)
     a = p.parse_args()
-    a.limit = min(getattr(a, "limit", 10), 25)
+    a.limit = max(1, min(getattr(a, "limit", 10), 25))
     {"reddit": cmd_reddit, "github": cmd_github, "web": cmd_web}[a.cmd](a)
 
 

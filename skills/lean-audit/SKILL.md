@@ -16,4 +16,7 @@ Read-only repository audit.
 
 ## Output
 
-Write the report to a file the user names (default `lean-audit-<date>.md` outside the repo), ranked must-fix / should-fix / cleanup. Each finding: where, what is wrong in plain words, what it costs if left, smallest fix, effort guess. Put a short "deletable" list at the end with the evidence for each item. State what you did not read. Do not change the repo.
+Write the report to a file the user names; default is the session scratchpad or the user's home folder, never inside the audited repo (it can hold notes about weak spots or leaked keys), ranked must-fix / should-fix / cleanup. Each finding: where, what is wrong in plain words, what it costs if left, smallest fix, effort guess. Put a short "deletable" list at the end with the evidence for each item. State what you did not read. Do not change the repo.
+
+---
+Idea source (not copied): the audit skill of the Ponytail project (MIT, https://github.com/DietrichGebert/ponytail). Wording here is our own.
