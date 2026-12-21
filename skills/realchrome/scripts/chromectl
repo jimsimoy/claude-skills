@@ -1,0 +1,1103 @@
+#!/usr/bin/env python3
+"""chromectl - drive an already-running Chrome over the DevTools Protocol.
+
+Part of the realchrome skill. Standard library only: its own minimal WebSocket
+client speaks CDP straight to Chrome, so there is no browser library, no npm
+package and no daemon in between.
+
+Design rules (each one came from a real failure):
+  * The Chrome to attach to is always explicit (--chrome) and the banner on
+    stderr names the one actually reached, so it can never attach to the wrong
+    instance silently.
+  * Every command opens its own connection and closes it. Nothing queues behind
+    a long-running command, so `watch` can run while other commands work.
+  * Tabs chromectl did not open belong to the user: commands that change a page
+    (goto, click, fill, select, press, eval, close) refuse them unless --force.
+    Reading (tabs, text, shot, watch, console, fetch) is always allowed.
+  * Clicks are real mouse events at the element's centre, after a hit test, so
+    decorative overlays do not block them and covered elements are reported.
+  * Secrets for `fill` come from a file line or an environment variable and are
+    never printed.
+  * Request bodies that look like credentials are redacted in `watch` output.
+
+Run `chromectl --help` or `chromectl <command> --help`.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import socket
+import struct
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+VERSION = "1.0.0"
+STATE_DIR = os.path.expanduser(os.environ.get("CHROMECTL_HOME", "~/.chromectl"))
+STATE_FILE = os.path.join(STATE_DIR, "state.json")  # replaced per Chrome instance in connect()
+_LOADED_IDS = set()
+SHOTS_DIR = os.path.join(STATE_DIR, "shots")
+
+# Where Chrome writes DevToolsActivePort while its built-in remote debugging
+# (chrome://inspect/#remote-debugging) is switched on.
+EVERYDAY_PORT_FILES = [
+    "~/Library/Application Support/Google/Chrome/DevToolsActivePort",
+    "~/.config/google-chrome/DevToolsActivePort",
+    os.path.join(os.environ.get("LOCALAPPDATA", "~"), "Google/Chrome/User Data/DevToolsActivePort"),
+]
+
+# Hosts for which `--insecure-local` may switch off certificate checks.
+LOCAL_HOST_RE = re.compile(
+    r"^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|localhost\.[a-z0-9.-]+|[a-z0-9.-]+\.(local|test|localhost))$",
+    re.I,
+)
+
+SECRET_KEY_RE = re.compile(r"(pass(word)?|pwd|secret|token|api[_-]?key|auth|session|cookie|csrf|nonce|jwt|bearer|otp|code|key|sig)", re.I)
+
+
+class ChromectlError(Exception):
+    pass
+
+
+def eprint(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# Minimal WebSocket client (RFC 6455, client side, text frames only)
+# --------------------------------------------------------------------------
+
+class WebSocket:
+    GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    def __init__(self, url, timeout=15):
+        u = urllib.parse.urlparse(url)
+        if u.scheme != "ws":
+            raise ChromectlError("only ws:// endpoints are supported, got " + url)
+        host, port = u.hostname, u.port or 80
+        path = u.path + ("?" + u.query if u.query else "")
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        # No Origin header on purpose: Chrome rejects DevTools sockets that send
+        # one unless it was started with --remote-allow-origins.
+        req = (
+            "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        ).format(path, host, port, key)
+        self.sock.sendall(req.encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ChromectlError("connection closed during WebSocket handshake")
+            head += chunk
+        head, self.buf = head.split(b"\r\n\r\n", 1)
+        lines = head.decode("latin-1").split("\r\n")
+        if " 101 " not in lines[0] + " ":
+            raise ChromectlError("WebSocket handshake refused: " + lines[0])
+        expect = base64.b64encode(hashlib.sha1((key + self.GUID).encode()).digest()).decode()
+        accept = ""
+        for line in lines[1:]:
+            k, _, v = line.partition(":")
+            if k.strip().lower() == "sec-websocket-accept":
+                accept = v.strip()
+        if accept != expect:
+            raise ChromectlError("WebSocket handshake: bad Sec-WebSocket-Accept")
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(65536, n - len(self.buf)))
+            if not chunk:
+                raise ChromectlError("Chrome closed the DevTools connection")
+            self.buf += chunk
+        data, self.buf = self.buf[:n], self.buf[n:]
+        return data
+
+    def send(self, text):
+        payload = text.encode("utf-8")
+        n = len(payload)
+        header = bytearray([0x81])  # FIN + text
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack("!H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack("!Q", n)
+        mask = os.urandom(4)
+        header += mask
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def _send_control(self, opcode, payload=b""):
+        mask = os.urandom(4)
+        frame = bytes([0x80 | opcode, 0x80 | len(payload)]) + mask
+        frame += bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(frame)
+
+    def recv(self, timeout):
+        """Return one complete text message, or None if `timeout` passes first."""
+        self.sock.settimeout(timeout)
+        parts = []
+        try:
+            while True:
+                b1, b2 = self._read(2)
+                self.sock.settimeout(30)  # a frame has started: never abandon it half-read
+                fin, opcode = b1 & 0x80, b1 & 0x0F
+                n = b2 & 0x7F
+                if n == 126:
+                    n = struct.unpack("!H", self._read(2))[0]
+                elif n == 127:
+                    n = struct.unpack("!Q", self._read(8))[0]
+                if b2 & 0x80:
+                    m = self._read(4)
+                    data = bytes(b ^ m[i % 4] for i, b in enumerate(self._read(n)))
+                else:
+                    data = self._read(n)
+                if opcode == 0x9:  # ping
+                    self._send_control(0xA, data)
+                    continue
+                if opcode == 0xA:  # pong
+                    continue
+                if opcode == 0x8:
+                    raise ChromectlError("Chrome closed the DevTools connection")
+                parts.append(data)
+                if fin:
+                    return b"".join(parts).decode("utf-8", "replace")
+                # Only the first fragment's wait honours `timeout`.
+        except socket.timeout:
+            if parts:
+                raise ChromectlError("timed out mid-message")
+            return None
+
+    def close(self):
+        try:
+            self._send_control(0x8, struct.pack("!H", 1000))
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------
+# CDP connection
+# --------------------------------------------------------------------------
+
+class CDP:
+    def __init__(self, ws_url):
+        self.ws = WebSocket(ws_url)
+        self.next_id = 0
+        self.events = []
+        self.sessions = []
+
+    def send(self, method, params=None, session=None, timeout=30):
+        self.next_id += 1
+        msg = {"id": self.next_id, "method": method, "params": params or {}}
+        if session:
+            msg["sessionId"] = session
+        self.ws.send(json.dumps(msg))
+        deadline = time.time() + timeout
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                raise ChromectlError("timed out waiting for " + method)
+            raw = self.ws.recv(left)
+            if raw is None:
+                continue
+            m = json.loads(raw)
+            if m.get("id") == self.next_id:
+                if "error" in m:
+                    raise ChromectlError("{}: {}".format(method, m["error"].get("message")))
+                return m.get("result", {})
+            if "method" in m:
+                self.events.append(m)
+
+    def next_event(self, timeout):
+        if self.events:
+            return self.events.pop(0)
+        raw = self.ws.recv(timeout)
+        if raw is None:
+            return None
+        m = json.loads(raw)
+        return m if "method" in m else None
+
+    def wait_event(self, method, session=None, timeout=30):
+        deadline = time.time() + timeout
+        kept = []
+        try:
+            while time.time() < deadline:
+                ev = self.next_event(max(0.05, deadline - time.time()))
+                if ev is None:
+                    continue
+                if ev["method"] == method and (session is None or ev.get("sessionId") == session):
+                    return ev
+                kept.append(ev)
+            return None
+        finally:
+            self.events = kept + self.events
+
+    def attach(self, target_id):
+        r = self.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+        self.sessions.append(r["sessionId"])
+        return r["sessionId"]
+
+    def close(self):
+        # Detaching ends per-session overrides (emulation, ignored cert errors).
+        for s in self.sessions:
+            try:
+                self.send("Target.detachFromTarget", {"sessionId": s}, timeout=5)
+            except ChromectlError:
+                pass
+        self.ws.close()
+
+
+def resolve_endpoint(spec):
+    """Turn --chrome into (ws_url, human label)."""
+    spec = spec or os.environ.get("CHROMECTL_CHROME") or "9222"
+    if spec.startswith("ws://"):
+        return spec, spec.split("/devtools")[0]
+    if spec == "everyday":
+        for f in EVERYDAY_PORT_FILES:
+            p = os.path.expanduser(f)
+            if os.path.isfile(p):
+                with open(p) as fh:
+                    lines = fh.read().split()
+                if len(lines) >= 2:
+                    return "ws://127.0.0.1:{}{}".format(lines[0], lines[1]), "everyday Chrome 127.0.0.1:" + lines[0]
+        raise ChromectlError(
+            "everyday Chrome has remote debugging OFF (no DevToolsActivePort file).\n"
+            "Ask the user to open chrome://inspect/#remote-debugging in that Chrome and switch it on."
+        )
+    if spec.isdigit():
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:{}/json/version".format(spec), timeout=5) as r:
+                info = json.load(r)
+        except Exception as e:
+            raise ChromectlError("no debuggable Chrome on 127.0.0.1:{} ({})".format(spec, e))
+        return info["webSocketDebuggerUrl"], "127.0.0.1:" + spec
+    raise ChromectlError("--chrome must be a port, 'everyday' or a ws:// URL, got " + spec)
+
+
+def connect(args):
+    ws_url, label = resolve_endpoint(args.chrome)
+    global STATE_FILE
+    # one state file per Chrome instance (endpoint host:port), so tabs opened in one Chrome are never pruned by another
+    inst = hashlib.sha1(urllib.parse.urlparse(ws_url).netloc.encode()).hexdigest()[:10]
+    STATE_FILE = os.path.join(STATE_DIR, "state-{}.json".format(inst))
+    cdp = CDP(ws_url)
+    ver = cdp.send("Browser.getVersion")
+    pages = page_targets(cdp)
+    if not args.quiet:
+        eprint("chromectl: {} via {} ({} tabs)".format(ver.get("product", "?"), label, len(pages)))
+    return cdp
+
+
+# --------------------------------------------------------------------------
+# State: which tabs chromectl opened, and their names
+# --------------------------------------------------------------------------
+
+def _read_state_file():
+    try:
+        with open(STATE_FILE) as fh:
+            d = json.load(fh)
+        if isinstance(d.get("tabs"), dict):
+            return d
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {"tabs": {}}
+
+
+def load_state():
+    st = _read_state_file()
+    _LOADED_IDS.clear()
+    _LOADED_IDS.update(st["tabs"])
+    return st
+
+
+def save_state(st):
+    # merge: keep tabs another chromectl command added since we loaded (a long `watch` must not drop them)
+    for k, v in _read_state_file()["tabs"].items():
+        if k not in _LOADED_IDS and k not in st["tabs"]:
+            st["tabs"][k] = v
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(st, fh, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
+def page_targets(cdp):
+    r = cdp.send("Target.getTargets")
+    return [t for t in r["targetInfos"] if t["type"] == "page"]
+
+
+def prune_state(st, live_ids):
+    st["tabs"] = {k: v for k, v in st["tabs"].items() if k in live_ids}
+
+
+def resolve_tab(cdp, ref, st):
+    pages = page_targets(cdp)
+    ids = {p["targetId"]: p for p in pages}
+    for tid, meta in st["tabs"].items():
+        if meta.get("name") == ref and tid in ids:
+            return ids[tid]
+    if ref.startswith("url:"):
+        needle = ref[4:]
+        hits = [p for p in pages if needle in p["url"]]
+    else:
+        hits = [p for p in pages if p["targetId"].lower().startswith(ref.lower())]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        raise ChromectlError("no tab matches '{}' (try `chromectl tabs`)".format(ref))
+    raise ChromectlError("'{}' matches {} tabs; be more specific".format(ref, len(hits)))
+
+
+def is_mine(st, target_id):
+    return target_id in st["tabs"]
+
+
+def guard_mine(st, tab, args, action):
+    if not is_mine(st, tab["targetId"]) and not getattr(args, "force", False):
+        raise ChromectlError(
+            "refusing to {} in a tab chromectl did not open ({}). It belongs to the user. "
+            "Open your own tab with `chromectl open`, or pass --force only if the user asked.".format(
+                action, tab["url"][:80]
+            )
+        )
+
+
+# --------------------------------------------------------------------------
+# Page helpers
+# --------------------------------------------------------------------------
+
+def evaluate(cdp, session, expr, timeout=30):
+    r = cdp.send(
+        "Runtime.evaluate",
+        {"expression": expr, "awaitPromise": True, "returnByValue": True, "userGesture": True},
+        session=session,
+        timeout=timeout,
+    )
+    if "exceptionDetails" in r:
+        d = r["exceptionDetails"]
+        msg = d.get("exception", {}).get("description") or d.get("text")
+        raise ChromectlError("page script error: " + str(msg).splitlines()[0])
+    return r.get("result", {}).get("value")
+
+
+def check_local_host(url):
+    host = urllib.parse.urlparse(url).hostname or ""
+    if not LOCAL_HOST_RE.match(host):
+        raise ChromectlError("--insecure-local is only for local dev hosts, not " + host)
+
+
+def ignore_cert_errors(cdp, session, url):
+    check_local_host(url)
+    cdp.send("Security.setIgnoreCertificateErrors", {"ignore": True}, session=session)
+
+
+def navigate(cdp, session, url, timeout):
+    cdp.send("Page.enable", session=session)
+    r = cdp.send("Page.navigate", {"url": url}, session=session, timeout=timeout)
+    if r.get("errorText"):
+        raise ChromectlError("navigation failed: " + r["errorText"])
+    if not r.get("loaderId"):
+        return  # same-document navigation: no load event follows
+    if cdp.wait_event("Page.loadEventFired", session, timeout) is None:
+        state = evaluate(cdp, session, "document.readyState")
+        eprint("chromectl: no load event within {}s (readyState={})".format(timeout, state))
+
+
+def js_str(s):
+    return json.dumps(s)
+
+
+FIND_JS = r"""
+(function(sel, text, contains, nth) {
+  function visible(el) {
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+  }
+  let els;
+  if (sel) {
+    els = Array.from(document.querySelectorAll(sel));
+  } else {
+    const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+    const all = Array.from(document.querySelectorAll('body *'));
+    els = all.filter(el => {
+      const t = norm(el.innerText || el.value || el.getAttribute('aria-label'));
+      return contains ? t.includes(text) : t === text;
+    });
+    // Keep the innermost matches: drop any element that contains another match.
+    els = els.filter(el => !els.some(o => o !== el && el.contains(o)));
+  }
+  els = els.filter(visible);
+  if (els.length <= nth) return {found: false, count: els.length};
+  const el = els[nth];
+  el.scrollIntoView({block: 'center', inline: 'center'});
+  const r = el.getBoundingClientRect();
+  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+  const hit = document.elementFromPoint(x, y);
+  // A hit inside the same clickable ancestor (button/link/label) counts as ours.
+  const clickable = el.closest('a,button,label,[role],summary,input,select,textarea') || el;
+  const ok = !!hit && (el.contains(hit) || hit.contains(el) || clickable.contains(hit));
+  const desc = n => n ? (n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') +
+      (typeof n.className === 'string' && n.className ? '.' + n.className.trim().split(/\s+/).slice(0, 2).join('.') : '')) : 'nothing';
+  return {found: true, count: els.length, x: x, y: y, el: desc(el),
+          text: (el.innerText || el.value || '').trim().slice(0, 60), hitOk: ok, hit: desc(hit)};
+})(%s, %s, %s, %d)
+"""
+
+
+def find_element(cdp, session, args):
+    expr = FIND_JS % (
+        js_str(getattr(args, "selector", None)),
+        js_str(getattr(args, "text", None)),
+        "true" if getattr(args, "contains", False) else "false",
+        getattr(args, "nth", 0) or 0,
+    )
+    r = evaluate(cdp, session, expr)
+    if not r or not r.get("found"):
+        what = args.selector or "text '{}'".format(args.text)
+        raise ChromectlError("element not found: {} ({} visible matches)".format(what, (r or {}).get("count", 0)))
+    return r
+
+
+def mouse_click(cdp, session, x, y):
+    for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+        p = {"type": t, "x": x, "y": y, "button": "left", "clickCount": 1}
+        if t == "mouseMoved":
+            p = {"type": t, "x": x, "y": y}
+        cdp.send("Input.dispatchMouseEvent", p, session=session)
+
+
+KEYS = {
+    "Enter": ("Enter", 13, "\r"),
+    "Tab": ("Tab", 9, ""),
+    "Escape": ("Escape", 27, ""),
+    "Backspace": ("Backspace", 8, ""),
+    "ArrowDown": ("ArrowDown", 40, ""),
+    "ArrowUp": ("ArrowUp", 38, ""),
+}
+
+
+def redact_url(url):
+    """Blank the value of secret-looking query parameters before a URL is printed."""
+    u = urllib.parse.urlsplit(url)
+    if not u.query:
+        return url
+    pairs = []
+    for part in u.query.split("&"):
+        k, eq, v = part.partition("=")
+        pairs.append(k + eq + ("[redacted]" if eq and SECRET_KEY_RE.search(urllib.parse.unquote(k)) else v))
+    return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, "&".join(pairs), u.fragment))
+
+
+def redact(body):
+    if not body:
+        return body
+    try:
+        obj = json.loads(body)
+
+        def walk(o):
+            if isinstance(o, dict):
+                return {k: ("[redacted]" if SECRET_KEY_RE.search(k) else walk(v)) for k, v in o.items()}
+            if isinstance(o, list):
+                return [walk(v) for v in o]
+            return o
+
+        return json.dumps(walk(obj))
+    except ValueError:
+        pass
+    if "=" in body and "&" in body or re.match(r"^[\w.%-]+=", body or ""):
+        pairs = []
+        for part in body.split("&"):
+            k, eq, v = part.partition("=")
+            pairs.append(k + eq + ("[redacted]" if eq and SECRET_KEY_RE.search(urllib.parse.unquote(k)) else v))
+        return "&".join(pairs)
+    return body
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+def with_tab(args, fn, need_mine=None):
+    cdp = connect(args)
+    try:
+        st = load_state()
+        prune_state(st, {p["targetId"] for p in page_targets(cdp)})
+        tab = resolve_tab(cdp, args.tab, st)
+        if need_mine:
+            guard_mine(st, tab, args, need_mine)
+        session = cdp.attach(tab["targetId"])
+        out = fn(cdp, session, tab, st)
+        save_state(st)
+        return out
+    finally:
+        cdp.close()
+
+
+def cmd_info(args):
+    cdp = connect(args)
+    try:
+        v = cdp.send("Browser.getVersion")
+        print(json.dumps({"product": v.get("product"), "protocol": v.get("protocolVersion"),
+                          "tabs": len(page_targets(cdp))}, indent=1))
+    finally:
+        cdp.close()
+
+
+def cmd_tabs(args):
+    cdp = connect(args)
+    try:
+        st = load_state()
+        pages = page_targets(cdp)
+        prune_state(st, {p["targetId"] for p in pages})
+        save_state(st)
+        for p in pages:
+            if args.match and args.match not in p["url"] and args.match not in p["title"]:
+                continue
+            meta = st["tabs"].get(p["targetId"])
+            owner = "mine:" + (meta.get("name") or "-") if meta else "user"
+            print("{}  {:<18} {} | {}".format(p["targetId"][:8], owner[:18], p["title"][:60], p["url"][:120]))
+    finally:
+        cdp.close()
+
+
+def cmd_open(args):
+    if args.insecure_local:
+        check_local_host(args.url)  # refuse before a tab is created
+    cdp = connect(args)
+    try:
+        st = load_state()
+        prune_state(st, {p["targetId"] for p in page_targets(cdp)})
+        if args.name:
+            for tid, meta in st["tabs"].items():
+                if meta.get("name") == args.name:
+                    raise ChromectlError("a tab named '{}' is already open ({}); use goto".format(args.name, tid[:8]))
+        params = {"url": "about:blank", "background": bool(args.background)}
+        if args.like:
+            like = resolve_tab(cdp, args.like, st)
+            if like.get("browserContextId"):
+                params["browserContextId"] = like["browserContextId"]
+        r = cdp.send("Target.createTarget", params)
+        tid = r["targetId"]
+        st["tabs"][tid] = {"name": args.name, "created": int(time.time())}
+        save_state(st)
+        session = cdp.attach(tid)
+        if args.insecure_local:
+            ignore_cert_errors(cdp, session, args.url)
+        navigate(cdp, session, args.url, args.timeout)
+        title = evaluate(cdp, session, "document.title")
+        print("{}  opened {} | {}".format(tid[:8], args.url, title))
+    finally:
+        cdp.close()
+
+
+def cmd_goto(args):
+    def fn(cdp, session, tab, st):
+        if args.insecure_local:
+            ignore_cert_errors(cdp, session, args.url)
+        navigate(cdp, session, args.url, args.timeout)
+        print(evaluate(cdp, session, "location.href + ' | ' + document.title"))
+    with_tab(args, fn, need_mine="navigate")
+
+
+def cmd_reload(args):
+    def fn(cdp, session, tab, st):
+        if args.insecure_local:
+            ignore_cert_errors(cdp, session, tab["url"])
+        cdp.send("Page.enable", session=session)
+        cdp.send("Page.reload", {"ignoreCache": True}, session=session)
+        cdp.wait_event("Page.loadEventFired", session, args.timeout)
+        print(evaluate(cdp, session, "location.href + ' | ' + document.title"))
+    with_tab(args, fn, need_mine="reload")
+
+
+def cmd_text(args):
+    def fn(cdp, session, tab, st):
+        expr = "(document.querySelector({0}) || {{innerText: '(selector not found)'}}).innerText".format(
+            js_str(args.selector or "body"))
+        t = evaluate(cdp, session, expr) or ""
+        if not args.raw:
+            t = re.sub(r"\n\s*\n+", "\n", t)
+        print(t[: args.max])
+    with_tab(args, fn)
+
+
+def cmd_eval(args):
+    def fn(cdp, session, tab, st):
+        v = evaluate(cdp, session, args.js, timeout=args.timeout)
+        print(v if isinstance(v, str) else json.dumps(v, indent=1))
+    with_tab(args, fn, need_mine="run a script")
+
+
+def cmd_fetch(args):
+    method = args.method.upper()
+    if method not in ("GET", "HEAD"):
+        raise ChromectlError("fetch is read-only: GET or HEAD only")
+
+    path_l = args.path.lower()
+    if not getattr(args, "force", False) and re.search(r"(action=|logout|log-out|signout|_wpnonce|delete|remove|deactivate|activate)", path_l):
+        raise ChromectlError("fetch refuses a path that looks like an action ({}); a GET can change state. "
+                             "Pass --force only if the user asked.".format(args.path[:80]))
+    for spec in args.header_js or []:
+        if "=" not in spec or not re.fullmatch(r"[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*|\[['\"]?[\w$-]+['\"]?\])*", spec.split("=", 1)[1]):
+            raise ChromectlError("--header-js must be NAME=property.path (no calls or operators), e.g. X-WP-Nonce=wpApiSettings.nonce")
+
+    def fn(cdp, session, tab, st):
+        headers = {}
+        for h in args.header or []:
+            k, _, v = h.partition(":")
+            headers[k.strip()] = v.strip()
+        hjs = "{" + ",".join(
+            "{}: ({})".format(js_str(k), v) for k, v in (x.split("=", 1) for x in (args.header_js or []))
+        ) + "}"
+        expr = """(async () => {{
+          const h = Object.assign({0}, {1});
+          const r = await fetch({2}, {{method: {3}, credentials: 'same-origin', headers: h}});
+          return r.status + ' ' + (await r.text()).slice(0, {4});
+        }})()""".format(json.dumps(headers), hjs, js_str(args.path), js_str(method), args.max)
+        print(evaluate(cdp, session, expr, timeout=60))
+    with_tab(args, fn)
+
+
+def cmd_click(args):
+    def fn(cdp, session, tab, st):
+        r = find_element(cdp, session, args)
+        if not r["hitOk"] and not args.through:
+            raise ChromectlError("{} '{}' is covered by {} at its centre; not clicking (use --through to click anyway)".format(
+                r["el"], r["text"], r["hit"]))
+        mouse_click(cdp, session, r["x"], r["y"])
+        print("clicked {} '{}' at ({:.0f},{:.0f}){}".format(
+            r["el"], r["text"], r["x"], r["y"], "" if r["count"] == 1 else " [match {} of {}]".format(args.nth + 1, r["count"])))
+    with_tab(args, fn, need_mine="click")
+
+
+def secret_value(args):
+    if args.value is not None:
+        return args.value
+    if args.from_env:
+        v = os.environ.get(args.from_env)
+        if v is None:
+            raise ChromectlError("environment variable {} is not set".format(args.from_env))
+        return v
+    if args.from_file:
+        with open(os.path.expanduser(args.from_file), encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+        if not (1 <= args.line <= len(lines)):
+            raise ChromectlError("--line {} is outside the file ({} lines)".format(args.line, len(lines)))
+        return lines[args.line - 1].strip()
+    raise ChromectlError("give --value, --from-env or --from-file with --line")
+
+
+def cmd_fill(args):
+    val = secret_value(args)
+    hidden = args.value is None
+
+    def fn(cdp, session, tab, st):
+        args.text, args.contains = None, False
+        find_element(cdp, session, args)
+        ok = evaluate(cdp, session, """(function(sel){
+          const el = document.querySelector(sel); if (!el) return false;
+          el.focus();
+          if (typeof el.select === 'function') el.select();
+          else document.execCommand('selectAll');
+          return true; })(%s)""" % js_str(args.selector))
+        if not ok:
+            raise ChromectlError("could not focus " + args.selector)
+        cdp.send("Input.insertText", {"text": val}, session=session)
+        print("filled {} ({})".format(args.selector, "value hidden" if hidden else repr(val)))
+    with_tab(args, fn, need_mine="type")
+
+
+def cmd_select(args):
+    def fn(cdp, session, tab, st):
+        r = evaluate(cdp, session, """(function(sel, label, value){
+          const el = document.querySelector(sel);
+          if (!el || el.tagName !== 'SELECT') return {ok: false, why: 'no <select> matches'};
+          const opts = Array.from(el.options);
+          const o = value !== null ? opts.find(x => x.value === value)
+                                   : opts.find(x => x.text.trim() === label) || opts.find(x => x.text.includes(label));
+          if (!o) return {ok: false, why: 'no option matches', options: opts.map(x => x.text.trim()).slice(0, 40)};
+          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+          setter.call(el, o.value);
+          el.dispatchEvent(new Event('input', {bubbles: true}));
+          el.dispatchEvent(new Event('change', {bubbles: true}));
+          return {ok: true, chosen: o.text.trim()};
+        })(%s, %s, %s)""" % (js_str(args.selector), js_str(args.label), js_str(args.value)))
+        if not r.get("ok"):
+            raise ChromectlError("{}{}".format(r.get("why"), ("; options: " + "; ".join(r["options"])) if r.get("options") else ""))
+        print("selected '{}'".format(r["chosen"]))
+    with_tab(args, fn, need_mine="choose an option")
+
+
+def cmd_press(args):
+    if args.key not in KEYS:
+        raise ChromectlError("supported keys: " + ", ".join(KEYS))
+    key, code, text = KEYS[args.key]
+
+    def fn(cdp, session, tab, st):
+        base = {"key": key, "code": key, "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code}
+        down = dict(base, type="keyDown", text=text) if text else dict(base, type="rawKeyDown")
+        cdp.send("Input.dispatchKeyEvent", down, session=session)
+        cdp.send("Input.dispatchKeyEvent", dict(base, type="keyUp"), session=session)
+        print("pressed " + key)
+    with_tab(args, fn, need_mine="press keys")
+
+
+def cmd_wait(args):
+    def fn(cdp, session, tab, st):
+        if args.selector:
+            cond = "!!document.querySelector({})".format(js_str(args.selector))
+        elif args.text:
+            cond = "(document.body && document.body.innerText.includes({}))".format(js_str(args.text))
+        else:
+            cond = "document.readyState === 'complete'"
+        deadline = time.time() + args.timeout
+        while time.time() < deadline:
+            try:
+                if evaluate(cdp, session, cond):
+                    print("ready")
+                    return
+            except ChromectlError:
+                pass  # page mid-navigation
+            time.sleep(0.4)
+        raise ChromectlError("timed out after {}s waiting for {}".format(args.timeout, args.selector or args.text or "load"))
+    with_tab(args, fn)
+
+
+def cmd_shot(args):
+    def fn(cdp, session, tab, st):
+        if (args.width or args.height) and not is_mine(st, tab["targetId"]):
+            raise ChromectlError("--width/--height only on your own tabs: resizing the tab the user is watching shrinks their view")
+        if args.front:
+            cdp.send("Page.bringToFront", session=session)
+        if args.width or args.height:
+            cdp.send("Emulation.setDeviceMetricsOverride", {
+                "width": args.width or 1280, "height": args.height or 900,
+                "deviceScaleFactor": 0, "mobile": bool(args.width and args.width < 600)}, session=session)
+        if args.scroll:
+            # Walk down the page so lazy-loaded images load, then return to the top.
+            evaluate(cdp, session, """(async () => {
+              const step = Math.max(400, innerHeight * 0.8);
+              for (let y = 0; y < document.documentElement.scrollHeight; y += step) {
+                scrollTo(0, y); await new Promise(r => setTimeout(r, 250));
+              }
+              scrollTo(0, 0); await new Promise(r => setTimeout(r, 600));
+            })()""", timeout=120)
+        params = {"format": "png"}
+        if args.full:
+            m = cdp.send("Page.getLayoutMetrics", session=session)
+            size = m.get("cssContentSize") or m.get("contentSize")
+            params["clip"] = {"x": 0, "y": 0, "width": size["width"], "height": size["height"], "scale": 1}
+            params["captureBeyondViewport"] = True
+        r = cdp.send("Page.captureScreenshot", params, session=session, timeout=60)
+        if args.width or args.height:
+            cdp.send("Emulation.clearDeviceMetricsOverride", session=session)
+        out = args.out or os.path.join(SHOTS_DIR, "shot-{}.png".format(time.strftime("%Y%m%d-%H%M%S")))
+        out = os.path.expanduser(out)
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        with open(out, "wb") as fh:
+            fh.write(base64.b64decode(r["data"]))
+        print(out)
+    with_tab(args, fn)
+
+
+def cmd_front(args):
+    def fn(cdp, session, tab, st):
+        cdp.send("Page.bringToFront", session=session)
+        print("brought to front: " + tab["url"][:100])
+    with_tab(args, fn)
+
+
+def cmd_name(args):
+    def fn(cdp, session, tab, st):
+        guard_mine(st, tab, args, "rename")
+        st["tabs"].setdefault(tab["targetId"], {})["name"] = args.name
+        print("named {} '{}'".format(tab["targetId"][:8], args.name))
+    with_tab(args, fn)
+
+
+def cmd_close(args):
+    cdp = connect(args)
+    try:
+        st = load_state()
+        tab = resolve_tab(cdp, args.tab, st)
+        guard_mine(st, tab, args, "close")
+        cdp.send("Target.closeTarget", {"targetId": tab["targetId"]})
+        st["tabs"].pop(tab["targetId"], None)
+        save_state(st)
+        print("closed " + tab["url"][:100])
+    finally:
+        cdp.close()
+
+
+def cmd_watch(args):
+    def fn(cdp, session, tab, st):
+        cdp.send("Network.enable", session=session)
+        if args.console:
+            cdp.send("Runtime.enable", session=session)
+        reqs = {}
+        end = time.time() + args.seconds
+        print("watching {} for {}s (match={!r})".format(tab["url"][:80], args.seconds, args.match), flush=True)
+
+        def wanted(url):
+            return not url.startswith("data:") and (not args.match or args.match in url)
+
+        while time.time() < end:
+            ev = cdp.next_event(min(1.0, max(0.05, end - time.time())))
+            if not ev or ev.get("sessionId") != session:
+                continue
+            m, p = ev["method"], ev.get("params", {})
+            try:
+                if m == "Network.requestWillBeSent":
+                    rq = p["request"]
+                    reqs[p["requestId"]] = rq
+                    if wanted(rq["url"]) and (rq["method"] != "GET" or args.all):
+                        body = rq.get("postData")
+                        if body is None and rq.get("hasPostData"):
+                            body = "(binary or large body)"
+                        print("REQ  {} {}{}".format(rq["method"], redact_url(rq["url"])[:160],
+                                                    ("\n     body: " + redact(body)[:400]) if body else ""), flush=True)
+                elif m == "Network.responseReceived":
+                    rq = reqs.get(p["requestId"], {})
+                    rs = p["response"]
+                    if wanted(rs["url"]) and (rq.get("method", "GET") != "GET" or args.all or rs["status"] >= 400):
+                        reqs[p["requestId"]] = dict(rq, _status=rs["status"], _report=True)
+                        print("RESP {} {} {}".format(rs["status"], rq.get("method", "?"), redact_url(rs["url"])[:160]), flush=True)
+                elif m == "Network.loadingFinished" and args.bodies:
+                    rq = reqs.get(p["requestId"], {})
+                    if rq.get("_report"):
+                        b = cdp.send("Network.getResponseBody", {"requestId": p["requestId"]}, session=session)
+                        body = b.get("body", "")
+                        if b.get("base64Encoded"):
+                            body = "(binary, {} bytes)".format(len(base64.b64decode(body)))
+                        print("     body: " + redact(body)[:900], flush=True)
+                elif m == "Network.loadingFailed":
+                    rq = reqs.get(p["requestId"], {})
+                    if wanted(rq.get("url", "")):
+                        print("FAIL {} {} ({})".format(rq.get("method", "?"), redact_url(rq.get("url", "?"))[:160], p.get("errorText")), flush=True)
+                elif m == "Runtime.consoleAPICalled" and p.get("type") in ("error", "warning"):
+                    txt = " ".join(str(a.get("value", a.get("description", ""))) for a in p.get("args", []))
+                    print("CONSOLE {}: {}".format(p["type"], txt[:300]), flush=True)
+                elif m == "Runtime.exceptionThrown":
+                    d = p.get("exceptionDetails", {})
+                    print("EXCEPTION " + str(d.get("exception", {}).get("description") or d.get("text"))[:300], flush=True)
+            except ChromectlError as e:
+                print("     (could not read: {})".format(e), flush=True)
+        print("watch ended", flush=True)
+    with_tab(args, fn)
+
+
+def cmd_captcha(args):
+    def fn(cdp, session, tab, st):
+        r = evaluate(cdp, session, """Array.from(document.querySelectorAll(
+          '.g-recaptcha, iframe[src*="recaptcha"], iframe[src*="turnstile"], .cf-turnstile, .h-captcha, iframe[src*="hcaptcha"]'
+        )).map(e => e.tagName.toLowerCase() + (e.className ? '.' + String(e.className).split(' ')[0] : ''))""")
+        print("CAPTCHA present: " + ", ".join(r) if r else "no CAPTCHA found")
+    with_tab(args, fn)
+
+
+SELFTEST_HTML = """<!doctype html><title>chromectl selftest</title>
+<input id=t><select id=s><option value=a>Alpha</option><option value=b>Bravo</option></select>
+<button id=b onclick="document.getElementById('o').textContent='clicked:'+document.getElementById('t').value+':'+document.getElementById('s').value">Go now</button>
+<div id=o>idle</div>"""
+
+
+def cmd_selftest(args):
+    """Exercise every page command against a throwaway background tab."""
+    url = "data:text/html;base64," + base64.b64encode(SELFTEST_HTML.encode()).decode()
+    me = sys.argv[0]
+    base = [sys.executable, me, "--chrome", args.chrome or os.environ.get("CHROMECTL_CHROME") or "9222", "--quiet"]
+    import subprocess
+
+    def run(*a, expect=None):
+        p = subprocess.run(base + list(a), capture_output=True, text=True)
+        out = (p.stdout + p.stderr).strip()
+        ok = p.returncode == 0 and (expect is None or expect in out)
+        print("{}  {:<44} {}".format("PASS" if ok else "FAIL", " ".join(a)[:44], out.splitlines()[-1][:70] if out else ""))
+        return ok
+
+    name = "selftest-{}".format(os.getpid())
+    results = [
+        run("open", url, "--name", name, "--background", expect="opened"),
+        run("text", name, "--selector", "#o", expect="idle"),
+        run("fill", name, "#t", "--value", "hello", expect="filled"),
+        run("select", name, "#s", "--label", "Bravo", expect="Bravo"),
+        run("click", name, "--text", "Go now", expect="clicked"),
+        run("wait", name, "--text", "clicked:hello:b", "--timeout", "5", expect="ready"),
+        run("eval", name, "document.getElementById('o').textContent", expect="clicked:hello:b"),
+        run("shot", name, "--out", os.path.join(SHOTS_DIR, "selftest.png"), expect="selftest.png"),
+        run("close", name, expect="closed"),
+    ]
+    print("selftest: {}/{} passed".format(sum(results), len(results)))
+    if not all(results):
+        sys.exit(1)
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog="chromectl",
+        description="Drive an already-running Chrome over CDP (realchrome). Standard library only.",
+        epilog="TAB is a name given with `open --name`, a target-id prefix from `tabs`, or url:<substring>.",
+    )
+    ap.add_argument("--chrome", help="9222 (a port), 'everyday' (built-in remote debugging) or ws://... "
+                                     "[env CHROMECTL_CHROME, default 9222]")
+    ap.add_argument("--quiet", action="store_true", help="no connection banner on stderr")
+    ap.add_argument("--version", action="version", version="chromectl " + VERSION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def tabcmd(name, help_, mutating=False):
+        p = sub.add_parser(name, help=help_)
+        p.add_argument("tab")
+        if mutating:
+            p.add_argument("--force", action="store_true", help="act on a tab the user opened (only if they asked)")
+        return p
+
+    sub.add_parser("info", help="which Chrome is reached").set_defaults(fn=cmd_info)
+
+    p = sub.add_parser("tabs", help="list tabs (marks the ones chromectl opened)")
+    p.add_argument("--match", help="only tabs whose URL or title contains this")
+    p.set_defaults(fn=cmd_tabs)
+
+    p = sub.add_parser("open", help="open a new tab of your own")
+    p.add_argument("url")
+    p.add_argument("--name", help="name to refer to the tab by")
+    p.add_argument("--like", metavar="TAB", help="open in the same profile as this tab (same logins)")
+    p.add_argument("--background", action="store_true", help="do not bring the new tab to the front")
+    p.add_argument("--insecure-local", action="store_true", help="accept a self-signed cert (local dev hosts only)")
+    p.add_argument("--timeout", type=float, default=60)
+    p.set_defaults(fn=cmd_open)
+
+    p = tabcmd("goto", "navigate your tab", mutating=True)
+    p.add_argument("url")
+    p.add_argument("--insecure-local", action="store_true")
+    p.add_argument("--timeout", type=float, default=60)
+    p.set_defaults(fn=cmd_goto)
+
+    p = tabcmd("reload", "reload your tab", mutating=True)
+    p.add_argument("--insecure-local", action="store_true")
+    p.add_argument("--timeout", type=float, default=60)
+    p.set_defaults(fn=cmd_reload)
+
+    p = tabcmd("text", "print the page's visible text (any tab)")
+    p.add_argument("--selector", help="only this element (default body)")
+    p.add_argument("--max", type=int, default=6000)
+    p.add_argument("--raw", action="store_true", help="keep blank lines")
+    p.set_defaults(fn=cmd_text)
+
+    p = tabcmd("eval", "run a JS expression and print its value", mutating=True)
+    p.add_argument("js")
+    p.add_argument("--timeout", type=float, default=30)
+    p.set_defaults(fn=cmd_eval)
+
+    p = tabcmd("fetch", "GET a URL from inside the page, with its cookies (read-only)")
+    p.add_argument("path")
+    p.add_argument("--method", default="GET")
+    p.add_argument("--header", action="append", help="'Name: value' (repeatable)")
+    p.add_argument("--header-js", action="append", metavar="NAME=JSEXPR",
+                   help="header whose value is a page expression, e.g. X-WP-Nonce=wpApiSettings.nonce")
+    p.add_argument("--max", type=int, default=4000)
+    p.set_defaults(fn=cmd_fetch)
+
+    p = tabcmd("click", "real mouse click on an element", mutating=True)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--selector")
+    g.add_argument("--text", help="exact visible text (innermost match)")
+    p.add_argument("--contains", action="store_true", help="--text matches as a substring")
+    p.add_argument("--nth", type=int, default=0, help="0-based index among visible matches")
+    p.add_argument("--through", action="store_true", help="click even if another element covers it")
+    p.set_defaults(fn=cmd_click)
+
+    p = tabcmd("fill", "type into a field (replaces its value)", mutating=True)
+    p.add_argument("selector")
+    p.add_argument("--value", help="literal value (printed back; not for secrets)")
+    p.add_argument("--from-env", metavar="VAR", help="read the value from an environment variable (hidden)")
+    p.add_argument("--from-file", metavar="FILE", help="read the value from a line of a file (hidden)")
+    p.add_argument("--line", type=int, default=1, help="1-based line for --from-file")
+    p.set_defaults(fn=cmd_fill, nth=0)
+
+    p = tabcmd("select", "choose an option in a <select>", mutating=True)
+    p.add_argument("selector")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--label", help="option text (exact, else substring)")
+    g.add_argument("--value")
+    p.set_defaults(fn=cmd_select)
+
+    p = tabcmd("press", "press a key: " + ", ".join(KEYS), mutating=True)
+    p.add_argument("key")
+    p.set_defaults(fn=cmd_press)
+
+    p = tabcmd("wait", "wait for a selector, some text, or page load (any tab)")
+    p.add_argument("--selector")
+    p.add_argument("--text")
+    p.add_argument("--timeout", type=float, default=30)
+    p.set_defaults(fn=cmd_wait)
+
+    p = tabcmd("shot", "save a PNG screenshot (any tab)")
+    p.add_argument("--out", help="file path (default ~/.chromectl/shots/shot-<time>.png)")
+    p.add_argument("--full", action="store_true", help="whole page, not just the viewport")
+    p.add_argument("--front", action="store_true", help="bring the tab to the front first")
+    p.add_argument("--scroll", action="store_true",
+                   help="scroll through the page first so lazy-loaded images load (scrolls the tab)")
+    p.add_argument("--width", type=int, help="emulate this viewport width (your own tabs only)")
+    p.add_argument("--height", type=int)
+    p.set_defaults(fn=cmd_shot)
+
+    tabcmd("front", "bring a tab to the front").set_defaults(fn=cmd_front)
+
+    p = tabcmd("name", "rename one of your tabs")
+    p.add_argument("name")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_name)
+
+    p = tabcmd("close", "close one of your tabs", mutating=True)
+    p.set_defaults(fn=cmd_close)
+
+    p = tabcmd("watch", "log the page's network requests for a while (any tab)")
+    p.add_argument("--seconds", type=float, default=120)
+    p.add_argument("--match", help="only URLs containing this")
+    p.add_argument("--all", action="store_true", help="include GETs (default: non-GET + errors)")
+    p.add_argument("--bodies", action="store_true", help="print response bodies of reported requests")
+    p.add_argument("--console", action="store_true", help="also log console errors/warnings and exceptions")
+    p.set_defaults(fn=cmd_watch)
+
+    tabcmd("captcha", "report whether the page shows a CAPTCHA").set_defaults(fn=cmd_captcha)
+
+    sub.add_parser("selftest", help="exercise the commands on a throwaway background tab").set_defaults(fn=cmd_selftest)
+    return ap
+
+
+def main():
+    args = build_parser().parse_args()
+    try:
+        args.fn(args)
+    except ChromectlError as e:
+        eprint("chromectl: " + str(e))
+        sys.exit(2)
+    except (ConnectionError, OSError) as e:
+        eprint("chromectl: connection problem: {}".format(e))
+        sys.exit(2)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (KeyError, ValueError, TypeError) as e:
+        eprint("chromectl: unexpected {}: {}".format(type(e).__name__, e))
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

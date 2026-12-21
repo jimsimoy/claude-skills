@@ -33,7 +33,13 @@ scripts/chrome-debug.sh stop                                # closes only this i
 | Mode | What Claude reaches | When |
 |---|---|---|
 | **A. Dedicated debug profile** (default) | A separate Chrome instance with its own profile folder, DevTools on `127.0.0.1:9222` | Most tasks. Logins persist in that profile, so you log in once per site. |
-| **B. Your everyday Chrome** | Your real tabs, after you enable `chrome://inspect/#remote-debugging` | Only when you ask for it. Claude treats every existing tab as yours: read, never navigate or close. |
+| **B. Your everyday Chrome** | Your real tabs (every profile), after you enable `chrome://inspect/#remote-debugging` | Only when you ask for it. Claude treats every existing tab as yours: read, never navigate or close. |
+
+**Mode B in short:** you enable remote debugging at `chrome://inspect/#remote-debugging`. Chrome then
+writes a `DevToolsActivePort` file in its profile folder, and Claude connects to the exact WebSocket URL
+in that file (a bare auto-discovering connect can grab a different debug Chrome). Claude opens its own
+tabs from one of your tabs so they land in the right profile. Switch debugging off again when you're
+done. Steps: [SKILL.md](SKILL.md#attaching-to-the-users-everyday-chrome-mode-b).
 
 `REALCHROME_PROFILE` and `REALCHROME_PORT` pick the profile folder and port, so several logins can run
 side by side on different ports.
